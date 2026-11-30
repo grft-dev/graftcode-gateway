@@ -39,6 +39,7 @@ Option names are case-insensitive (for example `--httpport` and `--httpPort` are
 | `--runtime` | `auto` | Runtime to host: `auto`, `clr`, `netcore`, `java`, `jvm`, `python`, `python27`, `ruby`, `nodejs`, `php` |
 | `--modules` | *(empty)* | Comma-separated list of modules to host (DLLs, JARs, package paths, etc.) |
 | `--config` | *(empty)* | Path to a JSON config file or inline JSON string (see [Plugin server config](#plugin-server-config)) |
+| `--paymentConfig` | *(empty)* | Path to an agent-payments JSON file, or inline JSON. Omit to run without payments. When set, `merchantId` and `network` are required, along with signing keys, at least one provider plugin, and at least one paid tool (see [Agent payments](#agent-payments)) |
 | `--projectKey` | *(empty)* | Project key for portal authentication and project metadata. Use `env:jwt` form (for example `dev:eyJ...`) or a bare JWT. Get your key from [Graftcode Portal](https://portal.graftcode.com/). |
 | `--gatewayName` | *(empty)* | Stable gateway name sent to GSMU. When set, GSMU finds or creates that gateway and later runs reuse it. When omitted, GSMU assigns a new random name each run (for example `false-candlewood`). GG and Vision always show the name returned by GSMU. |
 | `--endpoint` | `https://grft.dev` | Graftcode API endpoint URL used for GSMU upload and related services |
@@ -217,6 +218,31 @@ GG hosts every runtime in-process (in-memory channel). .NET uses the latest runt
 | `HYPERTUBE_RUBY_RUNTIME_PATH` | Full path to the Ruby shared library, for example `C:\Ruby34-x64\bin\x64-ucrt-ruby340.dll` or `/usr/local/lib/libruby.so.3.4` |
 | `HYPERTUBE_PHP_RUNTIME_PATH` | Full path to the Thread Safe PHP embed library, for example `C:\php85\php8ts.dll` or `/opt/php/8.5/lib/libphp.so` |
 
+
+## Agent payments
+
+When `--paymentConfig` is set, GG speaks the agent payment protocol (x402 over MCP) for the tools listed in that file. A native payment provider plugin (loaded with `LoadLibrary`/`dlopen`) talks to the payment service. Without `--paymentConfig`, GG runs as before.
+
+The value may be a file path or inline JSON. Secrets use `{"secretRef":"env:NAME"}` and are resolved at startup. A missing environment variable, or a signing key shorter than 16 characters, stops GG. Typical variable names are `GRAFTCODE_PAYMENT_HMAC_KEY` for `challengeKey` and `GRAFTCODE_PAYMENT_CONTEXT_KEY` for `contextKey` (the same variable `Graftcode.Payment` reads). `GG_NODE_NAME` is optional; if it is unset, GG uses `nodeName` from the file, or `gg`.
+
+Required fields in the file: `merchantId`, `network` (GG will not start if either is missing or empty), `challengeKey`, `contextKey`, `providers` (at least one), and `tools` (at least one paid tool).
+
+Pricing for each paid tool:
+
+- **`offer`** (the default when `pricing` is omitted; the offer key then defaults to the tool name). On a 402 with no proof, GG always calls `PaymentProviderQuote` on the plugin for the current offer price. When the client sends a signed challenge, GG uses the amount and currency from that challenge and does not quote again.
+- **`sdk`** (`"pricing":{"mode":"sdk","class":"...","method":"..."}`). The merchant module computes the quote from the tool arguments. That method is not an MCP tool. The quote must return a `reference`, which GG passes to the provider in `createSession` and `verify`. Whether the computed price can be charged depends on the provider. The Zevio plugin maps `reference` to a Zevio offer (`offers` or a `qr_...` id), reads that offer again and rejects the session with `price_mismatch` unless the computed amount and currency equal the offer price exactly, because Zevio's `POST /payments/{qrId}` has no amount field. With Zevio, `sdk` mode therefore cannot charge dynamic prices; it only picks one of the predefined offers.
+
+Plugin libraries are resolved like transport plugins: a relative `library` is searched next to the config file, then in the process working directory, then next to the gg executable. The loader requires ABI version 2, including the `PaymentProviderQuote` export.
+
+Payment proofs:
+
+- A proof that GG cannot use (`params._meta["x402/payment"]` that is not `{"x402Version":2,"challenge":"..."}`, a challenge that is not a Graftcode challenge token, or one that was changed or signed with another key) gets an error result only: `isError: true` with `structuredContent` `{"x402Version":2,"error":"payment_malformed" | "challenge_malformed" | "challenge_signature_invalid","detail":"...","resource":{"tool":"..."},"accepts":[]}`. GG does not ask the provider for a quote and does not open a checkout session; the client gets a new quote by calling the tool again without `x402/payment`. The answer contains no values the client sent.
+- Replaying a challenge that was already paid is by design: GG does not keep a list of used challenges. Each call with that challenge is verified with the provider again and, while the challenge is valid, the tool runs again. A module that must run once per payment uses `x-graftcode-payment-consumption-key` (or `x-graftcode-payment-id`) to detect the repeat.
+- A payment covers only the GG that charged it. Every GG drops incoming `x-graftcode-*` headers, so in a GG-to-GG chain (a module behind one GG calling a module behind another GG) the payment is not passed on. A paid tool behind the second GG must be paid at that GG through MCP; a module there that calls `PaymentContext.TakeRequired` on a call that came in through a graft gets "no payment" (`payment_context_missing`).
+
+Request headers:
+
+- `Authorization` and `Cookie` are forwarded to the hosted module like every other request header (Graftcode Context headers), by design: the module may need the caller's identity. GG never logs header values, only names and lengths. Headers named `x-graftcode-*` are reserved for GG and are dropped when a client sends them.
 
 ## Plugin server config
 
